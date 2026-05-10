@@ -1,0 +1,499 @@
+# collectibles-admin-poc — Language-agnostic acceptance scenarios (v0.1.0)
+#
+# SCHEMA (normative for test generators)
+# - Each list item under a group key is one case with:
+#     name:          unique human description
+#     given:         minimal declarative fixtures (symbolic entities + relevant fields)
+#     when:          application operation to run after applying `given`
+#     expect:        assertions; absence of `error` implies success (`error: false` implicit)
+#     error: true    optional — operation must surface a domain/policy failure
+#     expect_error: optional when error: true — message substring OR stable `code`
+#
+# Conventions:
+# - Symbolic IDs (e.g. PROD_READY, ORDER_1) resolve to primary keys after seeding.
+# - Order states follow SPEC.md: DRAFT, PENDING_PAYMENT, PAID, PROCESSING,
+#   READY_TO_SHIP, SHIPPED, DELIVERED, CANCELLED.
+# - Product lifecycle: DRAFT, PROCUREMENT_VALIDATED, ACTIVE, DISCONTINUED, ARCHIVED.
+# - Movements: INBOUND, OUTBOUND, ADJUSTMENT, RESERVE, RELEASE.
+# - Default shipment consolidation in this file unless `given.config` overrides: SHIP_WHEN_ALL_LINES_READY.
+# - Roles: Admin, Purchasing, Warehouse, Ops_lead, CX_Support (map to your system strings).
+#
+# Implementations MUST read SPEC.md and translate `given` / `when` / `expect` into seeds +
+# service/command invocations + PHPUnit (or equivalent) assertions.
+
+version: "0.1.0"
+
+meta:
+  spec_version: "0.1.0"
+  default_shipping_consolidation_policy: SHIP_WHEN_ALL_LINES_READY
+  deterministic_clock: "2026-01-15T12:00:00Z" # optional reference clock for dashboard / SLA queries
+
+product_lifecycle:
+  - name: "active product may be added to a fresh order"
+    given:
+      products:
+        - { id: P_ACTIVE, sku: SKU-A, lifecycle_status: ACTIVE, selling_price_cents: 10000,
+            is_preorder: false, stock_on_hand: 5 }
+      customers: [{ id: C1 }]
+    when:
+      operation: PlaceOrderDraft
+      customer_id: C1
+      lines: [{ product_id: P_ACTIVE, qty: 1 }]
+    expect:
+      order:
+        exists: true
+        status_in: [DRAFT, PENDING_PAYMENT]
+
+  - name: "draft product cannot be sold"
+    given:
+      products:
+        - { id: P_DRAFT, sku: SKU-D, lifecycle_status: DRAFT, selling_price_cents: 10000,
+            is_preorder: false, stock_on_hand: 99 }
+      customers: [{ id: C1 }]
+    when:
+      operation: PlaceOrderDraft
+      customer_id: C1
+      lines: [{ product_id: P_DRAFT, qty: 1 }]
+    error: true
+    expect_error: { code: PRODUCT_NOT_SELLABLE }
+
+  - name: "procurement validation moves DRAFT to PROCUREMENT_VALIDATED"
+    given:
+      products:
+        - { id: P1, sku: SKU-PV, lifecycle_status: DRAFT, supplier_id: S1 }
+      suppliers: [{ id: S1, name: "ACME Import Ltd" }]
+      users: [{ id: U_PUR, roles: [Purchasing] }]
+    when:
+      operation: ValidateProcurementAndSku
+      product_id: P1
+      validated_by_user_id: U_PUR
+    expect:
+      products:
+        - { id: P1, lifecycle_status: PROCUREMENT_VALIDATED }
+
+orders_place_pay_processing:
+  - name: "marking simulated payment succeeds when pending"
+    given:
+      config: {}
+      customers: [{ id: C1 }]
+      products:
+        - { id: P1, sku: SKU-OK, lifecycle_status: ACTIVE, is_preorder: false, stock_on_hand: 10,
+            selling_price_cents: 5000 }
+      orders:
+        - { id: O1, customer_id: C1, status: PENDING_PAYMENT, lines: [{ product_id: P1, qty: 2 }] }
+    when:
+      operation: MarkOrderPaidSimulation
+      order_id: O1
+      payment: { paid: true, external_reference: PIX-XYZ }
+    expect:
+      orders:
+        - { id: O1, status: PAID }
+
+  - name: "valid PAID to PROCESSING transition opens operational workflows"
+    given:
+      customers: [{ id: C1 }]
+      products:
+        - { id: P1, sku: SKU-OK, lifecycle_status: ACTIVE, is_preorder: false, stock_on_hand: 5 }
+      orders:
+        - { id: O2, customer_id: C1, status: PAID, lines: [{ product_id: P1, qty: 1 }] }
+    when:
+      operation: StartOrderProcessing
+      order_id: O2
+    expect:
+      orders:
+        - { id: O2, status: PROCESSING }
+
+inventory_allocate_reserve:
+  - name: "reservation keeps totals non-negative and records RESERVE on ledger"
+    given:
+      customers: [{ id: C1 }]
+      products:
+        - { id: P1, sku: SKU-STK, lifecycle_status: ACTIVE, is_preorder: false, stock_on_hand: 3 }
+      orders:
+        - { id: O3, customer_id: C1, status: PROCESSING, lines: [{ id: OL1, product_id: P1, qty: 2 }] }
+    when:
+      operation: AllocateOrderLine
+      order_id: O3
+      order_line_id: OL1
+    expect:
+      products:
+        - { id: P1, stock_on_hand: 3 }
+      stock_reservations:
+        total_qty_for_product: { product_id: P1, qty: 2 }
+      inventory_movements:
+        contains_type: RESERVE
+
+  - name: "cannot reserve more than available quantity (zero imaginary inventory)"
+    given:
+      customers: [{ id: C1 }]
+      products:
+        - { id: P1, sku: SKU-STK2, lifecycle_status: ACTIVE, is_preorder: false, stock_on_hand: 1 }
+      orders:
+        - { id: O4, customer_id: C1, status: PROCESSING, lines: [{ id: OL1, product_id: P1, qty: 9 }] }
+    when:
+      operation: AllocateOrderLine
+      order_id: O4
+      order_line_id: OL1
+    error: true
+    expect_error: { code: INSUFFICIENT_STOCK }
+
+preorder_blocking_mixed_orders:
+  - name: "mixed basket: preorder line without stock blocks READY_TO_SHIP even when another line ships now"
+    given:
+      config: { shipping_consolidation_policy: SHIP_WHEN_ALL_LINES_READY }
+      customers: [{ id: C1 }]
+      products:
+        - { id: P_READY, sku: SKU-R, lifecycle_status: ACTIVE, is_preorder: false, stock_on_hand: 10 }
+        - { id: P_PRE, sku: SKU-PRE, lifecycle_status: ACTIVE, is_preorder: true, stock_on_hand: 0,
+            expected_inbound_date: "2026-02-01" }
+      orders:
+        - { id: O_MIX, customer_id: C1, status: PROCESSING,
+            lines:
+              - { id: OL_A, product_id: P_READY, qty: 1 }
+              - { id: OL_B, product_id: P_PRE, qty: 1 } }
+    when:
+      operation: AttemptTransitionToReadyToShip
+      order_id: O_MIX
+    error: true
+    expect_error: { code: ORDER_LINES_NOT_READY_TO_SHIP }
+    expect_snapshot:
+      order_blocks:
+        - { order_line_id: OL_B, reason_contains: preorder }
+
+  - name: "after reserving only instant lines consolidation still waits for preorder fulfilment"
+    given:
+      config: { shipping_consolidation_policy: SHIP_WHEN_ALL_LINES_READY }
+      customers: [{ id: C1 }]
+      products:
+        - { id: P_READY, sku: SKU-R2, lifecycle_status: ACTIVE, is_preorder: false, stock_on_hand: 10 }
+        - { id: P_PRE, sku: SKU-PRE2, lifecycle_status: ACTIVE, is_preorder: true, stock_on_hand: 0 }
+      orders:
+        - { id: O_MIX2, customer_id: C1, status: PROCESSING,
+            lines:
+              - { id: OL_A, product_id: P_READY, qty: 2 }
+              - { id: OL_B, product_id: P_PRE, qty: 1 } }
+    when:
+      sequence:
+        - { operation: AllocateOrderLine, order_id: O_MIX2, order_line_id: OL_A }
+        - { operation: AttemptTransitionToReadyToShip, order_id: O_MIX2 }
+    error: true
+    expect_error: { code: ORDER_LINES_NOT_READY_TO_SHIP }
+
+purchase_orders_goods_receipt:
+  - name: "PO receipt increases stock_on_hand and records INBOUND"
+    given:
+      suppliers: [{ id: SUP1 }]
+      products:
+        - { id: P_PRE3, sku: SKU-PRE3, lifecycle_status: ACTIVE, is_preorder: true, stock_on_hand: 0 }
+      purchase_orders:
+        - id: PO1
+          supplier_id: SUP1
+          status: APPROVED
+          lines:
+            - { product_id: P_PRE3, qty_ordered: 5, unit_cost_cents: 3000 }
+    when:
+      operation: ConfirmGoodsReceipt
+      purchase_order_id: PO1
+      lines:
+        - { product_id: P_PRE3, qty_received: 5, condition_note: "Mint C10 carton" }
+    expect:
+      products:
+        - { id: P_PRE3, stock_on_hand: 5 }
+      inventory_movements:
+        last_inbound_qty: { product_id: P_PRE3, qty: 5 }
+
+  - name: "after inbound the preorder line may allocate and order reaches READY_TO_SHIP"
+    given:
+      config: { shipping_consolidation_policy: SHIP_WHEN_ALL_LINES_READY }
+      customers: [{ id: C1 }]
+      suppliers: [{ id: SUP1 }]
+      products:
+        - { id: P_READY, sku: SKU-R3, lifecycle_status: ACTIVE, is_preorder: false, stock_on_hand: 10 }
+        - { id: P_PRE, sku: SKU-PRE4, lifecycle_status: ACTIVE, is_preorder: true, stock_on_hand: 5 }
+      orders:
+        - { id: O_OK, customer_id: C1, status: PROCESSING,
+            lines:
+              - { id: OL_A, product_id: P_READY, qty: 1 }
+              - { id: OL_B, product_id: P_PRE, qty: 1 } }
+    when:
+      sequence:
+        - { operation: AllocateOrderLine, order_id: O_OK, order_line_id: OL_A }
+        - { operation: AllocateOrderLine, order_id: O_OK, order_line_id: OL_B }
+        - { operation: AttemptTransitionToReadyToShip, order_id: O_OK }
+    expect:
+      orders:
+        - { id: O_OK, status: READY_TO_SHIP }
+
+shipping_and_stock_deduction:
+  - name: "dispatch from READY_TO_SHIP creates shipment plus coherent OUTBOUND"
+    given:
+      shipping_rates:
+        - { id: SR1, carrier_code: USPS_ECONOMY, label: "Economy ROW", country_iso: BR, rate_cents: 3500 }
+      customers: [{ id: C1 }]
+      products:
+        - { id: P1, sku: SKU-SHIP, lifecycle_status: ACTIVE, is_preorder: false, stock_on_hand: 10 }
+      orders:
+        - { id: O_SHIP, customer_id: C1, status: READY_TO_SHIP,
+            lines: [{ id: OLX, product_id: P1, qty: 2, reserved_qty: 2 }] }
+      stock_reservations:
+        - { order_line_id: OLX, qty: 2 }
+    when:
+      operation: ShipOrder
+      order_id: O_SHIP
+      shipment:
+        shipping_rate_id: SR1
+        package: { weight_grams: 500, dims_cm: [20, 15, 8] }
+        tracking_code: "BR987654321"
+        shipping_cost_cents: 3500
+    expect:
+      orders:
+        - { id: O_SHIP, status: SHIPPED }
+      shipments:
+        - { order_id: O_SHIP, tracking_code: "BR987654321", shipping_cost_cents: 3500 }
+      products:
+        - { id: P1, stock_on_hand: 8 }
+      inventory_movements:
+        contains_type: OUTBOUND
+
+  - name: "cannot dispatch order that is not READY_TO_SHIP"
+    given:
+      customers: [{ id: C1 }]
+      products:
+        - { id: P1, sku: SKU-X, lifecycle_status: ACTIVE, stock_on_hand: 4 }
+      orders:
+        - { id: O_BAD, customer_id: C1, status: PROCESSING,
+            lines: [{ id: OL1, product_id: P1, qty: 1 }] }
+      shipping_rates: [{ id: SR1 }]
+    when:
+      operation: ShipOrder
+      order_id: O_BAD
+      shipment: { shipping_rate_id: SR1, tracking_code: "X", shipping_cost_cents: 1, package: { weight_grams: 1 } }
+    error: true
+    expect_error: { code: INVALID_ORDER_STATUS_FOR_SHIPMENT }
+
+cancel_and_release:
+  - name: "cancelling PROCESSING order emits RELEASE freeing allocation capacity"
+    given:
+      customers: [{ id: C1 }]
+      products:
+        - { id: P1, sku: SKU-REL, lifecycle_status: ACTIVE, stock_on_hand: 5 }
+      orders:
+        - { id: O_CAN, customer_id: C1, status: PROCESSING,
+            lines: [{ id: OL1, product_id: P1, qty: 2, reserved_qty: 2 }] }
+      stock_reservations:
+        - { order_line_id: OL1, qty: 2 }
+    when:
+      operation: CancelOrder
+      order_id: O_CAN
+      reason: "Customer withdrew prior to fulfilment"
+    expect:
+      orders:
+        - { id: O_CAN, status: CANCELLED }
+      stock_reservations:
+        none_for_order: O_CAN
+      inventory_movements:
+        contains_type: RELEASE
+
+business_rules_rare_sku_cap:
+  - name: "active per-customer + SKU ceiling blocks superseding orders"
+    given:
+      customers: [{ id: C_RARE }]
+      products:
+        - { id: P_RARE, sku: SKU-RARE-1, lifecycle_status: ACTIVE, rarity: EPIC, is_limited: true,
+            stock_on_hand: 100, selling_price_cents: 9999 }
+      business_rules:
+        - id: BR1
+          active: true
+          priority: 10
+          scope: sku
+          sku_id: P_RARE
+          rule_type: MAX_UNITS_PER_CUSTOMER
+          max_units: 2
+          description: "Max two units per customer for this scarce SKU"
+    when:
+      operation: PlaceOrderDraft
+      customer_id: C_RARE
+      lines: [{ product_id: P_RARE, qty: 3 }]
+    error: true
+    expect_error: { code: BUSINESS_RULE_VIOLATION }
+
+  - name: "within cap order passes and emits auditable evaluation entry"
+    given:
+      customers: [{ id: C_RARE2 }]
+      products:
+        - { id: P_RARE, sku: SKU-RARE-2, lifecycle_status: ACTIVE, rarity: EPIC, is_limited: true,
+            stock_on_hand: 50, selling_price_cents: 9999 }
+      business_rules:
+        - id: BR2
+          active: true
+          priority: 10
+          scope: sku
+          sku_id: P_RARE
+          rule_type: MAX_UNITS_PER_CUSTOMER
+          max_units: 2
+          description: "Max two units per customer for this scarce SKU"
+    when:
+      operation: PlaceOrderDraft
+      customer_id: C_RARE2
+      lines: [{ product_id: P_RARE, qty: 1 }]
+    expect:
+      orders:
+        - { customer_id: C_RARE2, status_in: [DRAFT, PENDING_PAYMENT] }
+      audit_events:
+        contains_activity: BUSINESS_RULE_EVALUATED
+
+  - name: "documented Ops override clears violation and persists justification audit"
+    given:
+      customers: [{ id: C_VIP }]
+      users: [{ id: U_OPS, roles: [Ops_lead] }]
+      products:
+        - { id: P_RARE, sku: SKU-RARE-3, lifecycle_status: ACTIVE, rarity: LEGENDARY, is_limited: true,
+            stock_on_hand: 20, selling_price_cents: 19999 }
+      business_rules:
+        - id: BR3
+          active: true
+          priority: 10
+          scope: sku
+          sku_id: P_RARE
+          rule_type: MAX_UNITS_PER_CUSTOMER
+          max_units: 1
+          description: "Max one unit"
+    when:
+      operation: PlaceOrderDraftWithRuleOverride
+      customer_id: C_VIP
+      lines: [{ product_id: P_RARE, qty: 3 }]
+      override:
+        rule_id: BR3
+        acting_user_id: U_OPS
+        justification: "Strategic wholesale account authorised by leadership"
+    expect:
+      orders:
+        - { customer_id: C_VIP, status_in: [DRAFT, PENDING_PAYMENT] }
+      audit_events:
+        contains_activity: BUSINESS_RULE_OVERRIDE
+
+rbac_authorization:
+  - name: "Purchasing may create POs"
+    given:
+      users: [{ id: U1, roles: [Purchasing] }]
+      suppliers: [{ id: SUP1 }]
+      products:
+        - { id: P1, sku: SKU-PO, lifecycle_status: ACTIVE, stock_on_hand: 0 }
+    when:
+      operation: CreatePurchaseOrder
+      acting_user_id: U1
+      payload: { supplier_id: SUP1, lines: [{ product_id: P1, qty: 5, unit_cost_cents: 1000 }] }
+    expect:
+      purchase_orders:
+        count_min: 1
+
+  - name: "CX_Support cannot create POs"
+    given:
+      users: [{ id: U_CX, roles: [CX_Support] }]
+      suppliers: [{ id: SUP1 }]
+      products:
+        - { id: P1, sku: SKU-PO2, lifecycle_status: ACTIVE, stock_on_hand: 0 }
+    when:
+      operation: CreatePurchaseOrder
+      acting_user_id: U_CX
+      payload: { supplier_id: SUP1, lines: [{ product_id: P1, qty: 1, unit_cost_cents: 1000 }] }
+    error: true
+    expect_error: { code: FORBIDDEN }
+
+  - name: "Warehouse clerk records authorised receipt"
+    given:
+      users: [{ id: U_WH, roles: [Warehouse] }]
+      suppliers: [{ id: SUP1 }]
+      products:
+        - { id: P_RECV, sku: SKU-REC, lifecycle_status: ACTIVE, stock_on_hand: 0 }
+      purchase_orders:
+        - id: POX
+          supplier_id: SUP1
+          status: APPROVED
+          lines:
+            - { product_id: P_RECV, qty_ordered: 2, unit_cost_cents: 500 }
+    when:
+      operation: ConfirmGoodsReceipt
+      acting_user_id: U_WH
+      purchase_order_id: POX
+      lines:
+        - { product_id: P_RECV, qty_received: 2 }
+    expect:
+      products:
+        - { id: P_RECV, stock_on_hand: 2 }
+
+support_tickets:
+  - name: "create ticket on order plus ordered internal chatter"
+    given:
+      customers: [{ id: C1 }]
+      orders:
+        - { id: O_TKT, customer_id: C1, status: PROCESSING }
+      users:
+        - { id: U_CX1, roles: [CX_Support] }
+        - { id: U_CX2, roles: [CX_Support] }
+    when:
+      sequence:
+        - operation: CreateSupportTicketForOrder
+          acting_user_id: U_CX1
+          payload:
+            order_id: O_TKT
+            type: CUSTOMS_DELAY
+            severity: HIGH
+            proposed_resolution: "Email customer refreshed ETA plus goodwill coupon"
+        - operation: AddTicketInternalComment
+          acting_user_id: U_CX2
+          payload: { ticket_ref: TICKET_LAST, body: "Customer acknowledgement logged via Zendesk transcript" }
+    expect:
+      support_tickets:
+        - { order_id: O_TKT, type: CUSTOMS_DELAY, severity: HIGH, comments_min: 2 }
+
+dashboard_signals:
+  - name: "count PAID-but-not-processing orders awaiting warehouse allocation"
+    given:
+      customers: [{ id: Cx }]
+      products:
+        - { id: P1, sku: SKU-DASH1, lifecycle_status: ACTIVE, stock_on_hand: 10 }
+      orders:
+        - { id: OA, customer_id: Cx, status: PAID, lines: [{ product_id: P1, qty: 1 }] }
+        - { id: OB, customer_id: Cx, status: PROCESSING, lines: [{ product_id: P1, qty: 1 }] }
+        - { id: OC, customer_id: Cx, status: PENDING_PAYMENT, lines: [{ product_id: P1, qty: 1 }] }
+    when:
+      operation: QueryDashboardMetricsSnapshot
+      as_of_clock: "2026-01-15T12:00:00Z"
+    expect:
+      metrics:
+        paid_awaiting_allocation_count: 1
+
+  - name: "flag overdue preorder when expected_inbound_date precedes deterministic clock sans stock coverage"
+    given:
+      customers: [{ id: Cy }]
+      products:
+        - { id: PRELATE, sku: SKU-LATE, lifecycle_status: ACTIVE, is_preorder: true, stock_on_hand: 0,
+            expected_inbound_date: "2026-01-01" }
+      orders:
+        - { id: O_LATE, customer_id: Cy, status: PROCESSING,
+            lines: [{ id: OLL1, product_id: PRELATE, qty: 1 }] }
+    when:
+      operation: QueryDashboardMetricsSnapshot
+      as_of_clock: "2026-01-15T12:00:00Z"
+    expect:
+      metrics:
+        preorder_overdue_orders_min: 1
+
+inventory_adjustment:
+  - name: "negative adjustment with rationale updates ledger and stock_on_hand"
+    given:
+      products:
+        - { id: P_ADJ, sku: SKU-AJ, lifecycle_status: ACTIVE, stock_on_hand: 8 }
+      users: [{ id: U_WH, roles: [Warehouse] }]
+    when:
+      operation: InventoryAdjustment
+      acting_user_id: U_WH
+      product_id: P_ADJ
+      qty_delta: -2
+      reason: "COSMETIC_CARTON_CRUSH_WRITE_OFF"
+    expect:
+      products:
+        - { id: P_ADJ, stock_on_hand: 6 }
+      inventory_movements:
+        contains_type: ADJUSTMENT
