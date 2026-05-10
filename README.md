@@ -12,8 +12,6 @@ Repository contents:
 - `tests.yaml` declarative cases (`given`, `when`, `expect`; 24 total).
 - `INSTALL.md` copy-paste agent prompt plus verification breakdown.
 
-Paste this into Cursor, Claude Code, Codex, or similar:
-
 ```text
 Implement the Collectibles Ops Admin POC per SPEC.md in this repository (Laravel).
 
