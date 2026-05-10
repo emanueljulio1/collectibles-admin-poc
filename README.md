@@ -33,4 +33,3 @@ See INSTALL.md for the complete expected `when.operation` catalogue and divergen
 
 Licence: Apache Licence, Version 2.0. Files: [`LICENSE`](LICENSE), [`NOTICE`](NOTICE). Apache's own boilerplate spells "License".
 
-Related project using the same distribution shape at smaller scope: [`whenwords`](https://github.com/dbreunig/whenwords).
