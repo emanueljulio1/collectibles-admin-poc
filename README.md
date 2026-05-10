@@ -1,7 +1,5 @@
 # collectibles-admin-poc
 
-Ghost repository: no runnable Laravel application is checked in. You get a written spec, YAML acceptance scenarios, and install notes so an agent or developer can generate the app next to these files.
-
 Target idea: internal admin and ops for a collectibles shop. Catalogue (franchise, pre-order, rarity), mixed order lines, stock ledgers, purchase orders through goods receipt, international dispatch fields, support tickets, business rules with audit.
 
 Default shipment rule in spec: `SHIP_WHEN_ALL_LINES_READY`. Movement types include `INBOUND`, `OUTBOUND`, `ADJUSTMENT`, `RESERVE`, `RELEASE`. MVP payment is simulated.
